@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = [
+    "qshare-proto",
+    "qshare-daemon",
+    "qshare-tray",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["QShare Contributors"]
+
+[workspace.dependencies]
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+
+# D-Bus IPC
+zbus = { version = "4", features = ["tokio"] }
+zvariant = { version = "4", features = ["serde_bytes"] }
+
+# Protocol Buffers
+prost = "0.13"
+
+# Cryptography
+ring = "0.17"
+p256 = { version = "0.13", features = ["ecdsa"] }
+signature = "2.2"
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+
+# Error handling
+anyhow = "1"
+thiserror = "2"
+
+# Encoding
+base64 = "0.22"
+
+# Observability
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Bluetooth
+bluer = { version = "0.17", features = ["bluetoothd"] }
+uuid = { version = "1.0" }

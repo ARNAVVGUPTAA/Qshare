@@ -1,0 +1,185 @@
+// QShare — Nearby Connections / Quick Share protocol definitions
+// Based on Google's offline_wire_formats.proto and sharing_nearby wire format.
+// This is a skeleton subset; extend as protocol support expands.
+
+syntax = "proto2";
+package nearby;
+
+// ---------------------------------------------------------------------------
+// Top-level frame — every message on the wire is wrapped in this envelope.
+// ---------------------------------------------------------------------------
+
+message OfflineFrame {
+  enum Version {
+    UNKNOWN_VERSION = 0;
+    V1 = 1;
+  }
+  optional Version version = 1;
+  optional V1Frame v1 = 2;
+}
+
+message V1Frame {
+  enum FrameType {
+    UNKNOWN_FRAME_TYPE = 0;
+    CONNECTION_REQUEST = 1;
+    CONNECTION_RESPONSE = 2;
+    PAYLOAD_TRANSFER = 3;
+    BANDWIDTH_UPGRADE_NEGOTIATION = 4;
+    KEEP_ALIVE = 5;
+    DISCONNECTION = 6;
+    PAIRED_KEY_ENCRYPTION = 7;
+  }
+  optional FrameType type = 1;
+
+  optional ConnectionRequestFrame connection_request = 2;
+  optional ConnectionResponseFrame connection_response = 3;
+  optional PayloadTransferFrame payload_transfer = 4;
+  optional KeepAliveFrame keep_alive = 5;
+  optional DisconnectionFrame disconnection = 6;
+}
+
+// ---------------------------------------------------------------------------
+// Connection establishment
+// ---------------------------------------------------------------------------
+
+message ConnectionRequestFrame {
+  optional string endpoint_id = 1;
+  optional string endpoint_name = 2;
+  optional bytes handshake_data = 3;
+  optional int32 nonce = 4;
+  optional bytes endpoint_info = 6;
+}
+
+message ConnectionResponseFrame {
+  enum ResponseStatus {
+    UNKNOWN_RESPONSE_STATUS = 0;
+    ACCEPT = 1;
+    REJECT = 2;
+  }
+  optional int32 status = 1; // 0 for OK
+  optional bytes handshake_data = 2;
+  optional ResponseStatus response = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Payload transfer
+// ---------------------------------------------------------------------------
+
+message PayloadTransferFrame {
+  enum PacketType {
+    UNKNOWN_PACKET_TYPE = 0;
+    DATA = 1;
+    CONTROL = 2;
+  }
+  optional PacketType packet_type = 1;
+  optional PayloadHeader payload_header = 2;
+  optional PayloadChunk payload_chunk = 3;
+  optional ControlMessage control_message = 4;
+}
+
+message PayloadHeader {
+  enum PayloadType {
+    UNKNOWN_PAYLOAD_TYPE = 0;
+    BYTES = 1;
+    FILE = 2;
+    STREAM = 3;
+  }
+  optional int64 id = 1;
+  optional PayloadType type = 2;
+  optional int64 total_size = 3;
+  optional bool is_sensitive = 4;
+
+  // For FILE payloads — the original filename.
+  optional string file_name = 5;
+  // MIME type of the payload.
+  optional string mime_type = 6;
+}
+
+message PayloadChunk {
+  enum Flags {
+    LAST_CHUNK = 0;
+  }
+  optional int32 flags = 1;
+  optional int64 offset = 2;
+  optional bytes body = 3;
+}
+
+message ControlMessage {
+  enum EventType {
+    UNKNOWN_EVENT_TYPE = 0;
+    PAYLOAD_CANCELED = 1;
+    PAYLOAD_ERROR = 2;
+  }
+  optional EventType event = 1;
+  optional int64 offset = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Utility frames
+// ---------------------------------------------------------------------------
+
+message KeepAliveFrame {
+  optional bool ack = 1;
+}
+
+message DisconnectionFrame {
+  // If true, this is a clean disconnect (not an error).
+  optional bool request_safe_to_disconnect = 1;
+  optional bool ack_safe_to_disconnect = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Quick Share introduction frame (sent inside a BYTES payload after
+// connection establishment to describe the transfer).
+// ---------------------------------------------------------------------------
+
+message IntroductionFrame {
+  repeated FileMetadata file_metadata = 1;
+  repeated TextMetadata text_metadata = 2;
+  repeated WifiCredentialsMetadata wifi_credentials_metadata = 3;
+}
+
+message FileMetadata {
+  enum Type {
+    UNKNOWN_FILE_TYPE = 0;
+    IMAGE = 1;
+    VIDEO = 2;
+    APP = 3;
+    AUDIO = 4;
+    DOCUMENT = 5;
+  }
+  optional string name = 1;
+  optional Type type = 2;
+  optional int64 payload_id = 3;
+  optional int64 size = 4;
+  optional string mime_type = 5;
+  optional string id = 6;
+}
+
+message TextMetadata {
+  enum Type {
+    UNKNOWN_TEXT_TYPE = 0;
+    TEXT = 1;
+    URL = 2;
+    PHONE_NUMBER = 3;
+    ADDRESS = 4;
+  }
+  optional string text_title = 1;
+  optional Type type = 2;
+  optional int64 payload_id = 3;
+  optional int64 size = 4;
+  optional string id = 5;
+}
+
+message WifiCredentialsMetadata {
+  optional string ssid = 1;
+  enum SecurityType {
+    UNKNOWN_SECURITY_TYPE = 0;
+    OPEN = 1;
+    WPA_PSK = 2;
+    WEP = 3;
+  }
+  optional SecurityType security_type = 2;
+  optional int64 payload_id = 3;
+  optional string id = 4;
+}

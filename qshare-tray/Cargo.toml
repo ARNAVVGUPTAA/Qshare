@@ -1,0 +1,21 @@
+[package]
+name = "qshare-tray"
+description = "QShare system tray UI — ksni AppIndicator, transfer progress, file picker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "qshare-tray"
+path = "src/main.rs"
+
+[dependencies]
+qshare-proto = { path = "../qshare-proto" }
+anyhow = { workspace = true }
+tokio = { workspace = true }
+zbus = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+ksni = "0.2"
+rfd = "0.15"
+futures-util = "0.3"
