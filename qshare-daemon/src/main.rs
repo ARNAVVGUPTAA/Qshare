@@ -7,6 +7,9 @@
 //!    advertises this device when visibility allows.
 //! 4. Listens for incoming TCP connections for file transport.
 
+// BLE advertising needs BlueZ, so it exists only on Linux. Everything else in
+// the daemon builds anywhere, which keeps it checkable off-platform.
+#[cfg(target_os = "linux")]
 mod ble;
 mod discovery;
 mod settings;
@@ -386,6 +389,7 @@ async fn main() -> anyhow::Result<()> {
         visibility: Visibility::parse(&settings.visibility).unwrap_or(Visibility::Visible),
     });
     // The BLE advertiser follows the same visibility as mDNS.
+    #[cfg(target_os = "linux")]
     let ble_advertisement_rx = advertisement_tx.subscribe();
 
     let state = Arc::new(RwLock::new(DaemonState::new(settings, advertisement_tx)));
@@ -441,6 +445,7 @@ async fn main() -> anyhow::Result<()> {
     // -----------------------------------------------------------------------
     // 3.5. Spawn BLE Advertiser (Wake-up trigger for Android devices)
     // -----------------------------------------------------------------------
+    #[cfg(target_os = "linux")]
     let _ble_handle = tokio::spawn(async move {
         if let Err(e) = ble::run_ble_advertiser(ble_advertisement_rx).await {
             warn!("BLE advertiser exited with error: {e}");

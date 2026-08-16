@@ -757,8 +757,11 @@ impl InboundTransfer {
         chunk: PayloadChunk,
     ) -> anyhow::Result<FrameOutcome> {
         let payload_id = header.id();
+        // Read the accessors before taking the body: unwrap_or_default moves it
+        // out of `chunk`, leaving nothing to call flags() or offset() on.
+        let is_last = (chunk.flags() & LAST_CHUNK) != 0;
+        let offset = chunk.offset();
         let body = chunk.body.unwrap_or_default();
-        let is_last = chunk.flags() & LAST_CHUNK != 0;
 
         {
             let file = self
@@ -769,11 +772,10 @@ impl InboundTransfer {
                 anyhow!("peer sent content for payload {payload_id} before it was accepted")
             })?;
 
-            if chunk.offset() != file.bytes_written {
+            if offset != file.bytes_written {
                 bail!(
-                    "chunk for '{}' claims offset {} but {} bytes have been written",
+                    "chunk for '{}' claims offset {offset} but {} bytes have been written",
                     file.name,
-                    chunk.offset(),
                     file.bytes_written
                 );
             }
