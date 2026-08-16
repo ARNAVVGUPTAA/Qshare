@@ -18,6 +18,7 @@ mod transfer;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch, RwLock};
@@ -426,19 +427,38 @@ async fn main() -> anyhow::Result<()> {
     // -----------------------------------------------------------------------
     // 3. Spawn mDNS discovery + advertisement loop
     // -----------------------------------------------------------------------
+    // Discovery is supervised rather than trusted to stay up. The mDNS library
+    // runs its own thread and can die on a malformed packet from *any* device
+    // on the network — one badly formed announcement from a printer or a camera
+    // used to close its channels and take the whole daemon down with it.
+    // Losing discovery must at worst cost visibility, and only until it is back.
     let discovery_state = Arc::clone(&state);
     let discovery_conn = dbus_conn.clone();
-    let discovery_handle = tokio::spawn(async move {
-        if let Err(e) = discovery::run_discovery_loop(
-            discovery_state,
-            peer_tx,
-            discovery_conn,
-            listen_port,
-            advertisement_rx,
-        )
-        .await
-        {
-            warn!("mDNS discovery loop exited with error: {e}");
+    let _discovery_handle = tokio::spawn(async move {
+        let mut backoff = Duration::from_secs(1);
+        loop {
+            match discovery::run_discovery_loop(
+                Arc::clone(&discovery_state),
+                peer_tx.clone(),
+                discovery_conn.clone(),
+                listen_port,
+                advertisement_rx.clone(),
+            )
+            .await
+            {
+                Ok(()) => warn!("mDNS discovery stopped"),
+                Err(e) => warn!("mDNS discovery failed: {e}"),
+            }
+
+            // Anything we discovered is stale once the browser is gone.
+            {
+                let mut daemon_state = discovery_state.write().await;
+                daemon_state.peers.clear();
+            }
+
+            warn!(seconds = backoff.as_secs(), "restarting mDNS discovery");
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_secs(30));
         }
     });
 
@@ -468,13 +488,12 @@ async fn main() -> anyhow::Result<()> {
     // -----------------------------------------------------------------------
     // 5. Wait for shutdown signal (SIGINT / SIGTERM)
     // -----------------------------------------------------------------------
+    // Only the transfer server is load-bearing: it is what receives files.
+    // Discovery supervises itself above, so its state never ends the process.
     info!("qshared ready — waiting for connections");
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {
             info!("received SIGINT, shutting down");
-        }
-        result = discovery_handle => {
-            warn!("discovery task exited unexpectedly: {result:?}");
         }
         result = transfer_handle => {
             warn!("transfer server exited unexpectedly: {result:?}");

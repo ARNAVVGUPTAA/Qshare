@@ -6,7 +6,7 @@
 //! - **Signal emission**: notifies clients (via D-Bus) whenever the peer list
 //!   or the settings change.
 
-use std::net::{IpAddr, UdpSocket};
+use std::net::UdpSocket;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -397,13 +397,15 @@ async fn handle_event(
                 }
             };
 
-            // Prefer the first IPv4 address; fall back to any address.
+            // Prefer the first IPv4 address; fall back to any address. The
+            // scope id on a link-local IPv6 would not survive the round trip
+            // through the string we hand out, so IPv4 is the useful one.
             let address = info
                 .get_addresses()
                 .iter()
-                .find(|a| matches!(a, IpAddr::V4(_)))
+                .find(|a| a.is_ipv4())
                 .or_else(|| info.get_addresses().iter().next())
-                .map(|a| a.to_string())
+                .map(|a| a.to_ip_addr().to_string())
                 .unwrap_or_default();
 
             let peer_info = PeerInfo {

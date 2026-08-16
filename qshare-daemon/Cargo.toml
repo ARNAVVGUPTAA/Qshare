@@ -18,7 +18,9 @@ ring = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 base64 = { workspace = true }
-mdns-sd = "0.12"
+# 0.12 panics on some malformed mDNS packets (index out of bounds in its DNS
+# parser), which killed the daemon on any busy network.
+mdns-sd = "0.21"
 prost.workspace = true
 
 # BLE advertising is BlueZ-specific. Gating it keeps the rest of the daemon —
