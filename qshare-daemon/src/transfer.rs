@@ -39,9 +39,8 @@ use qshare_proto::nearby::{
 };
 use qshare_proto::sharing_nearby::{
     self, connection_response_frame::Status as SharingStatus, paired_key_result_frame,
-    file_metadata::Type as SharingFileType, text_metadata,
-    v1_frame::FrameType as SharingFrameType, Frame as SharingFrame, IntroductionFrame,
-    PairedKeyEncryptionFrame, PairedKeyResultFrame, V1Frame as SharingV1Frame,
+    text_metadata, v1_frame::FrameType as SharingFrameType, Frame as SharingFrame,
+    IntroductionFrame, PairedKeyEncryptionFrame, PairedKeyResultFrame, V1Frame as SharingV1Frame,
 };
 use qshare_proto::DBUS_OBJECT_PATH;
 
@@ -183,78 +182,6 @@ fn text_kind(text_type: text_metadata::Type) -> &'static str {
         text_metadata::Type::Address => "address",
         text_metadata::Type::PhoneNumber => "phone",
         text_metadata::Type::Text | text_metadata::Type::Unknown => "text",
-    }
-}
-
-/// Guess a file's MIME type and Quick Share category from its extension.
-///
-/// The receiving device uses both to decide how to open what it is given.
-/// Announcing everything as an unknown `application/octet-stream` is why even
-/// a plain text file arrives as "unsupported". A small table beats a
-/// dependency here: the list only has to cover what people actually share.
-fn describe_file(file_name: &str) -> (&'static str, SharingFileType) {
-    let extension = Path::new(file_name)
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-
-    match extension.as_str() {
-        "jpg" | "jpeg" => ("image/jpeg", SharingFileType::Image),
-        "png" => ("image/png", SharingFileType::Image),
-        "gif" => ("image/gif", SharingFileType::Image),
-        "webp" => ("image/webp", SharingFileType::Image),
-        "heic" => ("image/heic", SharingFileType::Image),
-        "bmp" => ("image/bmp", SharingFileType::Image),
-        "svg" => ("image/svg+xml", SharingFileType::Image),
-
-        "mp4" => ("video/mp4", SharingFileType::Video),
-        "mkv" => ("video/x-matroska", SharingFileType::Video),
-        "webm" => ("video/webm", SharingFileType::Video),
-        "mov" => ("video/quicktime", SharingFileType::Video),
-        "3gp" => ("video/3gpp", SharingFileType::Video),
-
-        "mp3" => ("audio/mpeg", SharingFileType::Audio),
-        "m4a" => ("audio/mp4", SharingFileType::Audio),
-        "ogg" | "oga" => ("audio/ogg", SharingFileType::Audio),
-        "opus" => ("audio/opus", SharingFileType::Audio),
-        "wav" => ("audio/wav", SharingFileType::Audio),
-        "flac" => ("audio/flac", SharingFileType::Audio),
-
-        "apk" => (
-            "application/vnd.android.package-archive",
-            SharingFileType::App,
-        ),
-
-        // Everything below opens by MIME type rather than by category.
-        "txt" | "log" => ("text/plain", SharingFileType::Unknown),
-        "md" => ("text/markdown", SharingFileType::Unknown),
-        "html" | "htm" => ("text/html", SharingFileType::Unknown),
-        "csv" => ("text/csv", SharingFileType::Unknown),
-        "json" => ("application/json", SharingFileType::Unknown),
-        "xml" => ("application/xml", SharingFileType::Unknown),
-        "pdf" => ("application/pdf", SharingFileType::Unknown),
-        "zip" => ("application/zip", SharingFileType::Unknown),
-        "gz" => ("application/gzip", SharingFileType::Unknown),
-        "tar" => ("application/x-tar", SharingFileType::Unknown),
-        "7z" => ("application/x-7z-compressed", SharingFileType::Unknown),
-        "rar" => ("application/vnd.rar", SharingFileType::Unknown),
-        "doc" => ("application/msword", SharingFileType::Unknown),
-        "docx" => (
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            SharingFileType::Unknown,
-        ),
-        "xls" => ("application/vnd.ms-excel", SharingFileType::Unknown),
-        "xlsx" => (
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            SharingFileType::Unknown,
-        ),
-        "ppt" => ("application/vnd.ms-powerpoint", SharingFileType::Unknown),
-        "pptx" => (
-            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-            SharingFileType::Unknown,
-        ),
-
-        _ => ("application/octet-stream", SharingFileType::Unknown),
     }
 }
 
@@ -1474,8 +1401,6 @@ async fn send_to_peer(
         .with_context(|| format!("reading metadata for {file_path}"))?
         .len() as i64;
     let file_payload_id = random_payload_id();
-    let (mime_type, file_kind) = describe_file(&file_name);
-    info!(file = %file_name, mime_type, ?file_kind, "offering file");
 
     let announced_size = total_size.max(0) as u64;
     update_transfer(state, dbus_conn, transfer_id, move |info| {
@@ -1560,8 +1485,8 @@ async fn send_to_peer(
                                 payload_id: Some(file_payload_id),
                                 name: Some(file_name.clone()),
                                 size: Some(total_size),
-                                mime_type: Some(mime_type.to_string()),
-                                r#type: Some(file_kind as i32),
+                                mime_type: Some("application/octet-stream".to_string()),
+                                r#type: Some(sharing_nearby::file_metadata::Type::Unknown as i32),
                                 ..Default::default()
                             }],
                             ..Default::default()
