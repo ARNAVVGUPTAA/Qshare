@@ -82,6 +82,8 @@ pub enum Ukey2State {
     AwaitingClientFinished {
         private_key: EphemeralPrivateKey,
         client_commitment: Vec<u8>,
+        client_init_msg: Vec<u8>,
+        server_init_msg: Vec<u8>,
     },
 
     Complete {
@@ -99,6 +101,36 @@ pub struct Ukey2Handshake {
     rng: SystemRandom,
 }
 
+/// Encode an EC coordinate the way Java's `BigInteger.toByteArray()` does:
+/// big-endian, with a leading zero byte when the top bit is set so the peer
+/// never reads the value as negative.
+fn encode_point(coordinate: &[u8]) -> Vec<u8> {
+    let mut encoded = coordinate.to_vec();
+    if encoded.first().map_or(false, |first| *first >= 0x80) {
+        encoded.insert(0, 0x00);
+    }
+    encoded
+}
+
+/// Rebuild an uncompressed SEC1 point (`0x04 || X || Y`) from the signed
+/// big-endian coordinates carried inside a `GenericPublicKey`.
+///
+/// Coordinates arrive with either a sign byte prepended or leading zeroes
+/// stripped, so each one is trimmed or left-padded back to exactly 32 bytes.
+fn decode_point(x: &[u8], y: &[u8]) -> Vec<u8> {
+    let mut point = Vec::with_capacity(65);
+    point.push(0x04);
+    for coordinate in [x, y] {
+        if coordinate.len() > 32 {
+            point.extend_from_slice(&coordinate[coordinate.len() - 32..]);
+        } else {
+            point.extend(std::iter::repeat(0).take(32 - coordinate.len()));
+            point.extend_from_slice(coordinate);
+        }
+    }
+    point
+}
+
 impl Ukey2Handshake {
     pub fn new(role: Role) -> Result<Self> {
         Ok(Self {
@@ -110,8 +142,12 @@ impl Ukey2Handshake {
 
     /// (Initiator) Generate the ClientInit message.
     pub fn create_client_init(&mut self) -> Result<Vec<u8>> {
-        assert_eq!(self.role, Role::Initiator);
-        
+        if self.role != Role::Initiator {
+            return Err(CryptoError::HandshakeFailed(
+                "create_client_init requires the initiator role".into(),
+            ));
+        }
+
         let private_key = EphemeralPrivateKey::generate(&ECDH_P256, &self.rng)
             .map_err(|_| CryptoError::HandshakeFailed("Failed to generate private key".into()))?;
         
@@ -120,21 +156,11 @@ impl Ukey2Handshake {
         let pk_bytes: &[u8] = public_key.as_ref();
 
         // 1. Construct our ClientFinished message first
-        let mut x_vec = pk_bytes[1..33].to_vec();
-        if x_vec[0] >= 0x80 {
-            x_vec.insert(0, 0x00);
-        }
-        
-        let mut y_vec = pk_bytes[33..65].to_vec();
-        if y_vec[0] >= 0x80 {
-            y_vec.insert(0, 0x00);
-        }
-
         let generic_our_pubkey = crate::ukey::GenericPublicKey {
             r#type: crate::ukey::PublicKeyType::EcP256 as i32,
             ec_p256_public_key: Some(crate::ukey::EcP256PublicKey {
-                x: x_vec,
-                y: y_vec,
+                x: encode_point(&pk_bytes[1..33]),
+                y: encode_point(&pk_bytes[33..65]),
             }),
         };
         let mut generic_buf = Vec::new();
@@ -198,15 +224,111 @@ impl Ukey2Handshake {
         Ok(msg_buf)
     }
 
-    /// (Responder) Process a received ClientInit, generate ServerInit.
+    /// (Responder) Process a received ClientInit and produce the ServerInit to
+    /// send back.
+    ///
+    /// `client_init_msg` must be the exact bytes read off the wire — they are
+    /// retained verbatim because the session keys are derived over them.
     pub fn process_client_init(&mut self, client_init_msg: &[u8]) -> Result<Vec<u8>> {
-        assert_eq!(self.role, Role::Responder);
-        todo!("Implement Responder side of UKEY2")
+        if self.role != Role::Responder {
+            return Err(CryptoError::HandshakeFailed(
+                "process_client_init requires the responder role".into(),
+            ));
+        }
+
+        let msg = Ukey2Message::decode(client_init_msg)
+            .map_err(|e| CryptoError::HandshakeFailed(format!("decode Ukey2Message: {e}")))?;
+
+        if msg.message_type != Some(MsgType::ClientInit as i32) {
+            return Err(CryptoError::HandshakeFailed(format!(
+                "expected ClientInit, got message_type {:?}",
+                msg.message_type
+            )));
+        }
+
+        let client_init = Ukey2ClientInit::decode(msg.message_data.as_deref().unwrap_or(&[]))
+            .map_err(|e| CryptoError::HandshakeFailed(format!("decode Ukey2ClientInit: {e}")))?;
+
+        if client_init.version != Some(1) {
+            return Err(CryptoError::HandshakeFailed(format!(
+                "unsupported UKEY2 version {:?}",
+                client_init.version
+            )));
+        }
+
+        if client_init.random.as_deref().map_or(0, |r| r.len()) != 32 {
+            return Err(CryptoError::HandshakeFailed(
+                "ClientInit random must be 32 bytes".into(),
+            ));
+        }
+
+        // We only speak P-256/SHA-512; the peer offers a commitment per cipher.
+        let client_commitment = client_init
+            .cipher_commitments
+            .iter()
+            .find(|c| c.handshake_cipher == Some(Ukey2HandshakeCipher::P256Sha512 as i32))
+            .and_then(|c| c.commitment.clone())
+            .ok_or_else(|| {
+                CryptoError::HandshakeFailed("peer offered no P256_SHA512 commitment".into())
+            })?;
+
+        if client_init.next_protocol.as_deref() != Some("AES_256_CBC-HMAC_SHA256") {
+            return Err(CryptoError::HandshakeFailed(format!(
+                "unsupported next_protocol {:?}",
+                client_init.next_protocol
+            )));
+        }
+
+        let private_key = EphemeralPrivateKey::generate(&ECDH_P256, &self.rng)
+            .map_err(|_| CryptoError::HandshakeFailed("failed to generate private key".into()))?;
+        let public_key = private_key
+            .compute_public_key()
+            .map_err(|_| CryptoError::HandshakeFailed("failed to compute public key".into()))?;
+        let pk_bytes: &[u8] = public_key.as_ref();
+
+        let generic_public_key = crate::ukey::GenericPublicKey {
+            r#type: crate::ukey::PublicKeyType::EcP256 as i32,
+            ec_p256_public_key: Some(crate::ukey::EcP256PublicKey {
+                x: encode_point(&pk_bytes[1..33]),
+                y: encode_point(&pk_bytes[33..65]),
+            }),
+        };
+
+        let mut random_bytes = [0u8; 32];
+        self.rng
+            .fill(&mut random_bytes)
+            .map_err(|_| CryptoError::HandshakeFailed("RNG failed".into()))?;
+
+        let server_init = Ukey2ServerInit {
+            version: Some(1),
+            random: Some(random_bytes.to_vec()),
+            handshake_cipher: Some(Ukey2HandshakeCipher::P256Sha512 as i32),
+            public_key: Some(generic_public_key.encode_to_vec()),
+        };
+
+        let server_init_msg = Ukey2Message {
+            message_type: Some(MsgType::ServerInit as i32),
+            message_data: Some(server_init.encode_to_vec()),
+        }
+        .encode_to_vec();
+
+        self.state = Ukey2State::AwaitingClientFinished {
+            private_key,
+            client_commitment,
+            client_init_msg: client_init_msg.to_vec(),
+            server_init_msg: server_init_msg.clone(),
+        };
+
+        Ok(server_init_msg)
     }
 
     pub fn process_server_init(&mut self, server_init_msg: &[u8]) -> Result<Vec<u8>> {
-        assert_eq!(self.role, Role::Initiator);
-        
+        if self.role != Role::Initiator {
+            return Err(CryptoError::HandshakeFailed(
+                "process_server_init requires the initiator role".into(),
+            ));
+        }
+
         let msg = Ukey2Message::decode(server_init_msg)
             .map_err(|_| CryptoError::HandshakeFailed("Decode ukey2 message failed".into()))?;
             
@@ -226,25 +348,7 @@ impl Ukey2Handshake {
         let ec_pubkey = generic_pubkey.ec_p256_public_key
             .ok_or_else(|| CryptoError::HandshakeFailed("Missing ec_p256_public_key".into()))?;
 
-        let mut raw_peer_pubkey = vec![0x04];
-        
-        // Handle X coordinate
-        if ec_pubkey.x.len() > 32 {
-            raw_peer_pubkey.extend_from_slice(&ec_pubkey.x[ec_pubkey.x.len() - 32..]);
-        } else {
-            let pad_x = 32 - ec_pubkey.x.len();
-            raw_peer_pubkey.extend(std::iter::repeat(0).take(pad_x));
-            raw_peer_pubkey.extend_from_slice(&ec_pubkey.x);
-        }
-        
-        // Handle Y coordinate
-        if ec_pubkey.y.len() > 32 {
-            raw_peer_pubkey.extend_from_slice(&ec_pubkey.y[ec_pubkey.y.len() - 32..]);
-        } else {
-            let pad_y = 32 - ec_pubkey.y.len();
-            raw_peer_pubkey.extend(std::iter::repeat(0).take(pad_y));
-            raw_peer_pubkey.extend_from_slice(&ec_pubkey.y);
-        }
+        let raw_peer_pubkey = decode_point(&ec_pubkey.x, &ec_pubkey.y);
 
         let state = std::mem::replace(&mut self.state, Ukey2State::Failed("Invalid transition".into()));
         let (private_key, client_init_msg, client_finished_msg) = match state {
@@ -272,9 +376,87 @@ impl Ukey2Handshake {
     }
 
     /// (Responder) Process a received ClientFinished, completing the handshake.
-    pub fn process_client_finished(&mut self, _client_finished: &[u8]) -> Result<()> {
-        assert_eq!(self.role, Role::Responder);
-        todo!("Implement Responder side of UKEY2")
+    ///
+    /// `client_finished_msg` must be the exact bytes read off the wire: the
+    /// commitment the peer sent in ClientInit is a SHA-512 over them, and
+    /// verifying it is what stops an attacker swapping in their own public key.
+    pub fn process_client_finished(&mut self, client_finished_msg: &[u8]) -> Result<()> {
+        if self.role != Role::Responder {
+            return Err(CryptoError::HandshakeFailed(
+                "process_client_finished requires the responder role".into(),
+            ));
+        }
+
+        let state = std::mem::replace(
+            &mut self.state,
+            Ukey2State::Failed("invalid transition".into()),
+        );
+        let (private_key, client_commitment, client_init_msg, server_init_msg) = match state {
+            Ukey2State::AwaitingClientFinished {
+                private_key,
+                client_commitment,
+                client_init_msg,
+                server_init_msg,
+            } => (
+                private_key,
+                client_commitment,
+                client_init_msg,
+                server_init_msg,
+            ),
+            _ => {
+                return Err(CryptoError::InvalidState {
+                    expected: "AwaitingClientFinished",
+                    actual: "other",
+                })
+            }
+        };
+
+        let mut ctx = Context::new(&SHA512);
+        ctx.update(client_finished_msg);
+        if ctx.finish().as_ref() != client_commitment.as_slice() {
+            return Err(CryptoError::HandshakeFailed(
+                "ClientFinished does not match the committed hash".into(),
+            ));
+        }
+
+        let msg = Ukey2Message::decode(client_finished_msg)
+            .map_err(|e| CryptoError::HandshakeFailed(format!("decode Ukey2Message: {e}")))?;
+
+        if msg.message_type != Some(MsgType::ClientFinish as i32) {
+            return Err(CryptoError::HandshakeFailed(format!(
+                "expected ClientFinish, got message_type {:?}",
+                msg.message_type
+            )));
+        }
+
+        let client_finished = Ukey2ClientFinished::decode(msg.message_data.as_deref().unwrap_or(&[]))
+            .map_err(|e| CryptoError::HandshakeFailed(format!("decode Ukey2ClientFinished: {e}")))?;
+
+        let peer_public_key_bytes = client_finished.public_key.ok_or_else(|| {
+            CryptoError::HandshakeFailed("ClientFinished missing public key".into())
+        })?;
+
+        let generic_pubkey = crate::ukey::GenericPublicKey::decode(&peer_public_key_bytes[..])
+            .map_err(|e| CryptoError::HandshakeFailed(format!("decode GenericPublicKey: {e}")))?;
+
+        let ec_pubkey = generic_pubkey.ec_p256_public_key.ok_or_else(|| {
+            CryptoError::HandshakeFailed("peer public key is not EC P-256".into())
+        })?;
+
+        let raw_peer_pubkey = decode_point(&ec_pubkey.x, &ec_pubkey.y);
+        let peer_public_key = UnparsedPublicKey::new(&ECDH_P256, &raw_peer_pubkey);
+        let shared_secret = agreement::agree_ephemeral(private_key, &peer_public_key, |key_material| {
+            key_material.to_vec()
+        })
+        .map_err(|_| CryptoError::HandshakeFailed("ECDH agreement failed".into()))?;
+
+        self.state = Ukey2State::Complete {
+            shared_secret,
+            client_init_msg,
+            server_init_msg,
+        };
+
+        Ok(())
     }
 
     /// Consume the completed handshake and produce a [`SecureSession`]
