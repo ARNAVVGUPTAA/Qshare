@@ -76,6 +76,29 @@ fn build_instance_name(endpoint_id: [u8; 4]) -> String {
     URL_SAFE_NO_PAD.encode(&name)
 }
 
+/// Generate an endpoint id the way real Quick Share devices do.
+///
+/// Nearby Connections declares `endpoint_id` as a *string*, and the devices
+/// observed on the wire all use four upper-case alphanumerics — decoding their
+/// instance names gives ids like "3BKH", "AJN1", "8NSZ". Four raw random bytes
+/// are usually not valid UTF-8, so a peer that reads the field as text can
+/// reject the advertisement outright.
+fn random_endpoint_id() -> anyhow::Result<[u8; 4]> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+    let mut raw = [0u8; 4];
+    SystemRandom::new()
+        .fill(&mut raw)
+        .map_err(|_| anyhow::anyhow!("RNG failure"))?;
+
+    let mut endpoint_id = [0u8; 4];
+    for (slot, byte) in endpoint_id.iter_mut().zip(raw) {
+        // The modulo bias is irrelevant for a collision-avoidance nonce.
+        *slot = ALPHABET[byte as usize % ALPHABET.len()];
+    }
+    Ok(endpoint_id)
+}
+
 /// Describe our Quick Share service so nearby devices can find us.
 ///
 /// Building is separate from registering: visibility decides whether this is
@@ -86,10 +109,7 @@ fn build_service(device_name: &str, listen_port: u16) -> anyhow::Result<ServiceI
         device_name,
     ));
 
-    let rng = SystemRandom::new();
-    let mut endpoint_id = [0u8; 4];
-    rng.fill(&mut endpoint_id)
-        .map_err(|_| anyhow::anyhow!("RNG failure"))?;
+    let endpoint_id = random_endpoint_id()?;
     let instance_name = build_instance_name(endpoint_id);
 
     let hostname = format!("{}.local.", device_name.replace(' ', "-").to_lowercase());
