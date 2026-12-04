@@ -7,6 +7,7 @@
 
 pub mod crypto;
 pub mod dbus_iface;
+pub mod endpoint_info;
 
 /// Compiled Nearby Connections / Quick Share protobuf types.
 ///

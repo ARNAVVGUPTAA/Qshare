@@ -21,7 +21,7 @@ use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 use qshare_proto::dbus_iface::{
-    IncomingTransferInfo, PeerInfo, QShareManagerProxy,
+    PeerInfo, QShareManagerProxy, TextPayload, TransferDirection, TransferInfo, TransferState,
 };
 use qshare_proto::DBUS_BUS_NAME;
 
@@ -34,13 +34,6 @@ use qshare_proto::DBUS_BUS_NAME;
 enum TrayCommand {
     /// User clicked a peer — open a file picker and send to `peer_id`.
     SendFileTo { peer_id: String },
-    /// User accepted a pending incoming transfer.
-    AcceptTransfer {
-        transfer_id: String,
-        save_directory: String,
-    },
-    /// User rejected a pending incoming transfer.
-    RejectTransfer { transfer_id: String },
     /// User clicked Quit.
     Quit,
 }
@@ -227,6 +220,7 @@ async fn listen_for_signals(
     peers: Arc<Mutex<Vec<PeerInfo>>>,
     status_line: Arc<Mutex<String>>,
     tray_handle: ksni::Handle<QShareTray>,
+    clipboard: std::sync::mpsc::Sender<String>,
 ) {
     // --- peers_changed ---
     {
@@ -271,22 +265,8 @@ async fn listen_for_signals(
             use futures_util::StreamExt;
             while let Some(signal) = stream.next().await {
                 if let Ok(args) = signal.args() {
-                    let progress = args.progress();
-                    let pct = if progress.total_bytes > 0 {
-                        (progress.bytes_transferred * 100) / progress.total_bytes
-                    } else {
-                        0
-                    };
-                    let line = if progress.is_complete {
-                        if progress.error_message.is_empty() {
-                            "Transfer complete ✓".to_string()
-                        } else {
-                            format!("Transfer failed: {}", progress.error_message)
-                        }
-                    } else {
-                        format!("Transferring… {pct}%")
-                    };
-                    *status_clone.lock().unwrap_or_else(|e| e.into_inner()) = line;
+                    *status_clone.lock().unwrap_or_else(|e| e.into_inner()) =
+                        describe_progress(args.info());
                     handle_clone.update(|_tray| {});
                 }
             }
@@ -308,18 +288,213 @@ async fn listen_for_signals(
             use futures_util::StreamExt;
             while let Some(signal) = stream.next().await {
                 if let Ok(args) = signal.args() {
-                    let info: &IncomingTransferInfo = args.info();
+                    let info: &TransferInfo = args.info();
                     info!(
                         transfer_id = %info.transfer_id,
                         peer = %info.peer_name,
-                        file = %info.file_name,
-                        size = info.file_size,
+                        kind = %info.kind,
+                        offer = %info.description,
+                        size = info.total_bytes,
                         "incoming transfer notification"
                     );
-                    // TODO: Show a desktop notification prompting accept/reject.
+                    // Awaiting the prompt here also serialises them, so two
+                    // senders cannot stack dialogs on top of each other.
+                    prompt_for_transfer(&proxy, info).await;
                 }
             }
         });
+    }
+
+    // --- text_received ---
+    {
+        let conn = connection.clone();
+        tokio::spawn(async move {
+            let proxy = match QShareManagerProxy::new(&conn).await {
+                Ok(p) => p,
+                Err(e) => { warn!("proxy error: {e}"); return; }
+            };
+            let mut stream = match proxy.receive_text_received().await {
+                Ok(s) => s,
+                Err(e) => { warn!("failed to subscribe to text_received: {e}"); return; }
+            };
+            use futures_util::StreamExt;
+            while let Some(signal) = stream.next().await {
+                if let Ok(args) = signal.args() {
+                    let payload: &TextPayload = args.payload();
+                    info!(
+                        transfer_id = %payload.transfer_id,
+                        kind = %payload.kind,
+                        bytes = payload.text.len() as u64,
+                        "text received"
+                    );
+                    if clipboard.send(payload.text.clone()).is_err() {
+                        warn!("clipboard thread is gone — text was not copied");
+                    }
+                    show_received_text(payload).await;
+                }
+            }
+        });
+    }
+}
+
+/// One status line describing where a transfer has got to.
+fn describe_progress(info: &TransferInfo) -> String {
+    match TransferState::parse(&info.state) {
+        Some(TransferState::WaitingForConsent) => format!("Waiting: {}", info.description),
+        Some(TransferState::Complete) => {
+            if info.direction == TransferDirection::Incoming.as_str() {
+                format!("Received {}", info.description)
+            } else {
+                format!("Sent {}", info.description)
+            }
+        }
+        Some(TransferState::Failed) => format!("Failed: {}", info.error_message),
+        Some(TransferState::Cancelled) => "Transfer cancelled".to_string(),
+        Some(TransferState::Rejected) => "Transfer declined".to_string(),
+        // Treat an unrecognised state as in-flight rather than dropping it.
+        Some(TransferState::Transferring) | None => {
+            let percent = if info.total_bytes > 0 {
+                (info.bytes_transferred * 100) / info.total_bytes
+            } else {
+                0
+            };
+            format!("{}… {percent}%", info.description)
+        }
+    }
+}
+
+/// Tell the user what arrived, and offer to open it when it is a link.
+async fn show_received_text(payload: &TextPayload) {
+    let heading = match payload.kind.as_str() {
+        "url" => "Link received",
+        "address" => "Address received",
+        "phone" => "Phone number received",
+        _ => "Text received",
+    };
+
+    let mut body = String::new();
+    if !payload.title.is_empty() {
+        body.push_str(&payload.title);
+        body.push_str("\n\n");
+    }
+    body.push_str(&payload.text);
+    body.push_str("\n\nCopied to the clipboard.");
+
+    if payload.kind == "url" {
+        let answer = rfd::AsyncMessageDialog::new()
+            .set_level(rfd::MessageLevel::Info)
+            .set_title(heading)
+            .set_description(format!("{body}\n\nOpen it now?"))
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show()
+            .await;
+
+        if answer == rfd::MessageDialogResult::Yes {
+            open_link(&payload.text);
+        }
+        return;
+    }
+
+    rfd::AsyncMessageDialog::new()
+        .set_level(rfd::MessageLevel::Info)
+        .set_title(heading)
+        .set_description(body)
+        .show()
+        .await;
+}
+
+/// Hand a link to the desktop's default handler.
+fn open_link(url: &str) {
+    // The string came from a peer and `xdg-open` will act on any scheme it has
+    // a handler for, including `file://`. Only plain web links are safe here.
+    let url = url.trim();
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        warn!("refusing to open a link that is not http(s)");
+        return;
+    }
+
+    match std::process::Command::new("xdg-open").arg(url).spawn() {
+        Ok(_) => info!("handed the link to xdg-open"),
+        Err(e) => error!("could not run xdg-open: {e}"),
+    }
+}
+
+/// Own the clipboard on a dedicated thread and copy whatever is sent to it.
+///
+/// X11 and Wayland both make the setting process serve the selection, so the
+/// `Clipboard` has to outlive each copy — it cannot be created per message.
+fn spawn_clipboard_writer() -> std::sync::mpsc::Sender<String> {
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+
+    std::thread::spawn(move || {
+        let mut clipboard = match arboard::Clipboard::new() {
+            Ok(clipboard) => clipboard,
+            Err(e) => {
+                error!("clipboard unavailable, received text will not be copied: {e}");
+                return;
+            }
+        };
+
+        while let Ok(text) = rx.recv() {
+            if let Err(e) = clipboard.set_text(text) {
+                error!("failed to write to the clipboard: {e}");
+            }
+        }
+    });
+
+    tx
+}
+
+/// Ask the user whether to accept an offered transfer, then tell the daemon.
+///
+/// An empty save directory lets the daemon pick the user's download directory.
+async fn prompt_for_transfer(proxy: &QShareManagerProxy<'_>, info: &TransferInfo) {
+    let title = match info.kind.as_str() {
+        "url" => "Incoming link",
+        "text" | "address" | "phone" => "Incoming text",
+        _ => "Incoming file",
+    };
+
+    // A size is meaningful for a file and just noise for a short link.
+    let offer = if info.kind == "file" {
+        format!("{}  ({})", info.description, format_bytes(info.total_bytes))
+    } else {
+        info.description.clone()
+    };
+
+    let answer = rfd::AsyncMessageDialog::new()
+        .set_level(rfd::MessageLevel::Info)
+        .set_title(title)
+        .set_description(format!("{} wants to send you:\n\n{offer}", info.peer_name))
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show()
+        .await;
+
+    if answer == rfd::MessageDialogResult::Yes {
+        match proxy.accept_transfer(&info.transfer_id, "").await {
+            Ok(dest) => info!(dest = %dest, "transfer accepted"),
+            Err(e) => error!("accept_transfer failed: {e}"),
+        }
+    } else if let Err(e) = proxy.reject_transfer(&info.transfer_id).await {
+        error!("reject_transfer failed: {e}");
+    }
+}
+
+/// Format a byte count for display, e.g. `4.2 MB`.
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+
+    let mut size = bytes as f64;
+    let mut unit = 0;
+    while size >= 1024.0 && unit < UNITS.len() - 1 {
+        size /= 1024.0;
+        unit += 1;
+    }
+
+    if unit == 0 {
+        format!("{bytes} {}", UNITS[0])
+    } else {
+        format!("{size:.1} {}", UNITS[unit])
     }
 }
 
@@ -353,23 +528,6 @@ async fn process_commands(
                     }
                 } else {
                     info!("file picker cancelled");
-                }
-            }
-
-            TrayCommand::AcceptTransfer {
-                transfer_id,
-                save_directory,
-            } => {
-                match proxy.accept_transfer(&transfer_id, &save_directory).await {
-                    Ok(dest) => info!(dest = %dest, "transfer accepted"),
-                    Err(e) => error!("accept_transfer failed: {e}"),
-                }
-            }
-
-            TrayCommand::RejectTransfer { transfer_id } => {
-                match proxy.reject_transfer(&transfer_id).await {
-                    Ok(()) => info!("transfer rejected"),
-                    Err(e) => error!("reject_transfer failed: {e}"),
                 }
             }
 
@@ -433,7 +591,8 @@ async fn main() -> anyhow::Result<()> {
     // -----------------------------------------------------------------------
     // 4. Start D-Bus signal listeners
     // -----------------------------------------------------------------------
-    listen_for_signals(connection.clone(), peers, status_line, tray_handle).await;
+    let clipboard = spawn_clipboard_writer();
+    listen_for_signals(connection.clone(), peers, status_line, tray_handle, clipboard).await;
 
     // -----------------------------------------------------------------------
     // 5. Process commands from the tray UI

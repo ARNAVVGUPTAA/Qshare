@@ -34,8 +34,12 @@ message V1Frame {
   optional ConnectionRequestFrame connection_request = 2;
   optional ConnectionResponseFrame connection_response = 3;
   optional PayloadTransferFrame payload_transfer = 4;
-  optional KeepAliveFrame keep_alive = 5;
-  optional DisconnectionFrame disconnection = 6;
+  // Field 5 is BandwidthUpgradeNegotiationFrame. We never negotiate an upgrade,
+  // so it is reserved rather than modelled — but the number must stay claimed or
+  // the frames below shift onto the wrong tags.
+  reserved 5;
+  optional KeepAliveFrame keep_alive = 6;
+  optional DisconnectionFrame disconnection = 7;
 }
 
 // ---------------------------------------------------------------------------
@@ -44,7 +48,9 @@ message V1Frame {
 
 message ConnectionRequestFrame {
   optional string endpoint_id = 1;
-  optional string endpoint_name = 2;
+  // Bytes, not string: peers are free to put a non-UTF-8 name here and a
+  // `string` field would make the whole frame fail to decode.
+  optional bytes endpoint_name = 2;
   optional bytes handshake_data = 3;
   optional int32 nonce = 4;
   optional bytes endpoint_info = 6;
@@ -59,6 +65,19 @@ message ConnectionResponseFrame {
   optional int32 status = 1; // 0 for OK
   optional bytes handshake_data = 2;
   optional ResponseStatus response = 3;
+  optional OsInfo os_info = 4;
+}
+
+message OsInfo {
+  enum OsType {
+    UNKNOWN_OS_TYPE = 0;
+    ANDROID = 1;
+    CHROME_OS = 2;
+    WINDOWS = 3;
+    APPLE = 4;
+    LINUX = 100;
+  }
+  optional OsType type = 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -91,13 +110,14 @@ message PayloadHeader {
 
   // For FILE payloads — the original filename.
   optional string file_name = 5;
-  // MIME type of the payload.
-  optional string mime_type = 6;
+  // For FILE payloads — the folder the sender had it in. Field 6 is
+  // `parent_folder` in the upstream proto, not a MIME type.
+  optional string parent_folder = 6;
 }
 
 message PayloadChunk {
   enum Flags {
-    LAST_CHUNK = 0;
+    LAST_CHUNK = 0x1;
   }
   optional int32 flags = 1;
   optional int64 offset = 2;

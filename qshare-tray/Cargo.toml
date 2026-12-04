@@ -19,3 +19,7 @@ tracing-subscriber = { workspace = true }
 ksni = "0.2"
 rfd = "0.15"
 futures-util = "0.3"
+# Received links and text are useless unless they reach the clipboard, and the
+# tray is a long-lived process, which is what owning an X11/Wayland selection
+# requires.
+arboard = "3"

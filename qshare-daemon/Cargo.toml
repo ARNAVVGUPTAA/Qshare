@@ -18,7 +18,14 @@ ring = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 base64 = { workspace = true }
-mdns-sd = "0.12"
+# 0.12 panics on some malformed mDNS packets (index out of bounds in its DNS
+# parser), which killed the daemon on any busy network.
+mdns-sd = "0.21"
+prost.workspace = true
+
+# BLE advertising is BlueZ-specific. Gating it keeps the rest of the daemon —
+# the protocol, the transport, the D-Bus surface — buildable and testable on
+# other platforms, where it simply does not advertise over Bluetooth.
+[target.'cfg(target_os = "linux")'.dependencies]
 bluer = { workspace = true }
 uuid = { workspace = true }
-prost.workspace = true
